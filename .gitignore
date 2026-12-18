@@ -1,0 +1,41 @@
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies and generated frontend output
+node_modules/
+dist/
+dist-ssr/
+.vite/
+coverage/
+*.local
+*.tsbuildinfo
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+
+# Generated Tauri/Rust output
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
