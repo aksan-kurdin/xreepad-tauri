@@ -207,8 +207,10 @@ textarea {
 
 .navigation-panel {
   min-width: 220px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   gap: 6px;
   border-right: 1px solid #d8dee4;
   padding: 8px;
@@ -224,14 +226,18 @@ textarea {
 }
 
 .tree-placeholder {
+  min-height: 0;
   flex: 1;
+  overflow-y: auto;
   color: #57606a;
   font-size: 14px;
   padding: 4px;
 }
 
 .tree-note {
-  width: 100%;
+  min-width: 0;
+  flex: 1;
+  width: auto;
   min-height: 30px;
   border: 0;
   border-radius: 4px;
@@ -242,6 +248,72 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.tree-row.drop-before::before,
+.tree-row.drop-after::after {
+  position: absolute;
+  right: 0;
+  left: 0;
+  z-index: 2;
+  height: 2px;
+  border-radius: 2px;
+  background: #0969da;
+  content: "";
+  pointer-events: none;
+}
+
+.tree-row.drop-before::before {
+  top: -1px;
+}
+
+.tree-row.drop-after::after {
+  bottom: -1px;
+}
+
+.tree-row.drop-inside .tree-note {
+  background: #dbeafe;
+  box-shadow: inset 0 0 0 1px #0969da;
+}
+
+.tree-root-drop-indicator {
+  height: 2px;
+  margin: 4px 0;
+  border-radius: 2px;
+  background: #0969da;
+  pointer-events: none;
+}
+
+.tree-disclosure,
+.tree-disclosure-spacer {
+  width: 24px;
+  height: 30px;
+  flex: 0 0 24px;
+}
+
+.tree-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tree-disclosure:hover,
+.tree-disclosure:focus-visible {
+  background: #eef2f6;
+  outline: none;
 }
 
 .tree-note.active {
@@ -366,6 +438,49 @@ textarea {
 .visual-editor th {
   background: #f6f8fa;
   font-weight: 600;
+}
+
+.visual-editor .code-block {
+  position: relative;
+  margin: 12px 0;
+  overflow: hidden;
+  border: 1px solid #c8d1dc;
+  border-radius: 6px;
+  background: #f3f6fa;
+}
+
+.visual-editor .code-block pre {
+  margin: 0;
+  overflow: auto;
+  padding: 38px 14px 14px;
+  color: #24292f;
+  font: 14px/1.5 Consolas, "Courier New", monospace;
+}
+
+.visual-editor .code-block code {
+  font: inherit;
+  white-space: pre;
+}
+
+.visual-editor .code-copy-button {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  min-height: 26px;
+  border: 1px solid #c8d1dc;
+  border-radius: 4px;
+  background: #ffffff;
+  color: #24292f;
+  padding: 2px 8px;
+  cursor: pointer;
+  font: 12px/1.4 "Segoe UI", sans-serif;
+}
+
+.visual-editor .code-copy-button:hover,
+.visual-editor .code-copy-button:focus-visible {
+  border-color: #0969da;
+  background: #eef2f6;
+  outline: none;
 }
 
 .inline-attachment-widget {

@@ -2,6 +2,20 @@ import type { NoteDto } from "./tauri";
 
 type NoteTreeEntry = Pick<NoteDto, "id" | "parentId" | "sortOrder">;
 
+export type TreeDropPlacement = "before" | "inside" | "after";
+
+export function getTreeDropPlacement(
+  clientY: number,
+  top: number,
+  height: number,
+): TreeDropPlacement {
+  if (height <= 0) return "inside";
+  const relative = (clientY - top) / height;
+  if (relative <= 0.25) return "before";
+  if (relative >= 0.75) return "after";
+  return "inside";
+}
+
 export function getNoteSelectionAfterDelete(
   notes: readonly NoteTreeEntry[],
   deletedNoteId: string,

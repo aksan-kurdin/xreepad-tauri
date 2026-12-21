@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { NoteDto } from "./tauri";
-import { getNoteSelectionAfterDelete } from "./note-tree";
+import {
+  getNoteSelectionAfterDelete,
+  getTreeDropPlacement,
+} from "./note-tree";
 
 const note = (
   id: string,
@@ -51,5 +54,20 @@ describe("note selection after deletion", () => {
     expect(getNoteSelectionAfterDelete([note("only", null, 0)], "only")).toBe(
       null,
     );
+  });
+});
+
+describe("tree drop placement", () => {
+  it("uses the top and bottom quarters for sibling positions", () => {
+    expect(getTreeDropPlacement(102, 100, 40)).toBe("before");
+    expect(getTreeDropPlacement(138, 100, 40)).toBe("after");
+  });
+
+  it("uses the middle of a row for child placement", () => {
+    expect(getTreeDropPlacement(120, 100, 40)).toBe("inside");
+  });
+
+  it("falls back to child placement for a zero-height target", () => {
+    expect(getTreeDropPlacement(100, 100, 0)).toBe("inside");
   });
 });

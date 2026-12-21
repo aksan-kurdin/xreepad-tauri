@@ -5,6 +5,7 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
@@ -55,10 +56,15 @@ import {
 } from "./services/tauri";
 import { AiOperationGate, isAiTargetCurrent } from "./services/ai-operations";
 import {
+  decorateVisualCodeBlocks,
   htmlToMarkdown,
   markdownToHtml,
+  markdownSourceOffsetToTextOffset,
+  markdownToVisualHtml,
   sanitizeRichHtml,
+  visualCodeBlockText,
 } from "./services/markdown";
+import { toggleFencedCodeBlock } from "./services/markdown-code";
 import {
   attachmentMarkdownLink,
   insertMarkdownLinks,
@@ -68,6 +74,11 @@ import {
   markdownWithInlineAttachmentLinks,
   renderInlineAttachmentPreviews,
 } from "./services/inline-attachments";
+import { toggleMarkdownBlockFormat } from "./services/markdown-block";
+import {
+  getLastOpenedNotebookPath,
+  getRecentNotebookPaths,
+} from "./services/notebook-history";
 import {
   fileToBase64,
   canAcceptTextDrop,
@@ -92,7 +103,12 @@ import {
   type AttachmentDisplayMode,
   type TableWidths,
 } from "./services/metadata";
-import { getNoteSelectionAfterDelete } from "./services/note-tree";
+import {
+  getNoteSelectionAfterDelete,
+  getTreeDropPlacement,
+  type TreeDropPlacement,
+} from "./services/note-tree";
+import { titleFromFirstLine } from "./services/note-title";
 import {
   DEFAULT_EDITOR_ZOOM,
   adjustEditorZoom,
@@ -152,6 +168,10 @@ type AttachmentQuestionScope = {
   label: string;
 };
 
+type TreeDropIndicator =
+  | { type: "note"; noteId: string; placement: TreeDropPlacement }
+  | { type: "root-end" };
+
 const menuLabels = ["File", "Edit", "Notes", "Format", "Insert", "View", "Help"];
 const menuItems: Record<string, string[]> = {
   File: ["Save Note", "New Notebook", "Open Notebook", "Export Notebook", "Restore Notebook", "Exit"],
@@ -206,12 +226,85 @@ const toolbarActions: ToolbarAction[] = [
   { label: "Attach", icon: "attach.svg", shortcut: "Ctrl+Shift+A" },
 ];
 
+function setVisualTextSelection(
+  editor: HTMLDivElement,
+  start: number,
+  end: number,
+): Range {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) =>
+      node.parentElement?.closest(
+        ".code-copy-button, .inline-attachment-widget, .hidden-inline-attachment, .attachment-preview-actions, [data-attachment-ui]",
+      )
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT,
+  });
+  const textNodes: Text[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    if (node instanceof Text) textNodes.push(node);
+  }
+
+  const boundaryAt = (offset: number): [Node, number] => {
+    let remaining = Math.max(0, offset);
+    for (const textNode of textNodes) {
+      const length = textNode.textContent?.length ?? 0;
+      if (remaining <= length) return [textNode, remaining];
+      remaining -= length;
+    }
+    const last = textNodes[textNodes.length - 1];
+    return last
+      ? [last, last.textContent?.length ?? 0]
+      : [editor, 0];
+  };
+
+  const [startNode, startOffset] = boundaryAt(start);
+  const [endNode, endOffset] = boundaryAt(Math.max(start, end));
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  editor.focus();
+  const selection = document.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  return range;
+}
+
+function visualTextOffset(editor: HTMLDivElement, node: Node, offset: number): number {
+  const prefix = document.createRange();
+  prefix.selectNodeContents(editor);
+  prefix.setEnd(node, offset);
+  const walker = document.createTreeWalker(
+    prefix.cloneContents(),
+    NodeFilter.SHOW_TEXT,
+    {
+      acceptNode: (textNode) =>
+        textNode.parentElement?.closest(
+          ".code-copy-button, .inline-attachment-widget, .hidden-inline-attachment, .attachment-preview-actions, [data-attachment-ui]",
+        )
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT,
+    },
+  );
+  let length = 0;
+  let textNode: Node | null;
+  while ((textNode = walker.nextNode())) {
+    length += textNode.textContent?.length ?? 0;
+  }
+  return length;
+}
+
 function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
   const visualEditorRef = useRef<HTMLDivElement>(null);
   const sourceEditorRef = useRef<HTMLTextAreaElement>(null);
   const savedEditorRangeRef = useRef<Range | null>(null);
+  const pendingSourceToVisualSelectionRef = useRef<{
+    noteId: string;
+    start: number;
+    end: number;
+  } | null>(null);
   const focusNewNoteTitle = () => {
     requestAnimationFrame(() => {
       titleRef.current?.focus();
@@ -232,7 +325,10 @@ function App() {
   const ollamaModelSetupRef = useRef(false);
   const ollamaModelRef = useRef("");
   const ollamaUrlRef = useRef("http://127.0.0.1:11434");
-  const settingsLoadPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const settingsLoadPromiseRef = useRef<Promise<Record<string, unknown>>>(
+    Promise.resolve({}),
+  );
+  const settingsLoadErrorRef = useRef<string | null>(null);
   const noteHistoryRef = useRef(new Map<string, EditorHistory>());
   const historyIdentityRef = useRef<string | null>(null);
   const tableWidthsRef = useRef<TableWidths>([]);
@@ -278,6 +374,11 @@ function App() {
   const [fileDragOverEditor, setFileDragOverEditor] = useState(false);
   const [notebookPath, setNotebookPath] = useState<string | null>(null);
   const [notes, setNotes] = useState<NoteDto[]>([]);
+  const [treeDropIndicator, setTreeDropIndicator] =
+    useState<TreeDropIndicator | null>(null);
+  const [collapsedNoteIds, setCollapsedNoteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [searchResults, setSearchResults] = useState<NoteDto[]>([]);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
@@ -507,11 +608,8 @@ function App() {
 
   useEffect(() => {
     settingsLoadPromiseRef.current = getSettings()
-      .then((settings) => {
-        const recent = settings.recentNotebooks;
-        if (Array.isArray(recent)) {
-          setRecentNotebooks(recent.filter((value): value is string => typeof value === "string").slice(0, 10));
-        }
+      .then((settings): Record<string, unknown> => {
+        setRecentNotebooks(getRecentNotebookPaths(settings).slice(0, 10));
         if (typeof settings["ai/ollamaModel"] === "string") {
           const savedModel = settings["ai/ollamaModel"].trim();
           ollamaModelRef.current = savedModel;
@@ -530,16 +628,39 @@ function App() {
         if (typeof settings["ai/ocrLanguage"] === "string") {
           setOcrLanguage(settings["ai/ocrLanguage"]);
         }
+        return settings;
       })
-      .catch((error) =>
-        setStatusMessage(error instanceof Error ? error.toString() : String(error)),
-      );
+      .catch((error): Record<string, unknown> => {
+        const message =
+          error instanceof Error ? error.toString() : String(error);
+        settingsLoadErrorRef.current = message;
+        setStatusMessage(message);
+        return {};
+      });
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void initializeDefaultNotebook()
-      .then(async (path) => {
+    void settingsLoadPromiseRef.current
+      .then(async (settings) => {
+        if (cancelled) return;
+        let startupWarning = settingsLoadErrorRef.current
+          ? `Could not load saved notebook settings: ${settingsLoadErrorRef.current}. `
+          : "";
+        let path: string;
+        const lastOpenedPath = getLastOpenedNotebookPath(settings);
+        if (lastOpenedPath) {
+          try {
+            path = await openNotebook(lastOpenedPath);
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            startupWarning = `Could not reopen the last notebook (${lastOpenedPath}): ${message}. `;
+            path = await initializeDefaultNotebook();
+          }
+        } else {
+          path = await initializeDefaultNotebook();
+        }
         if (cancelled) return;
         let loaded = await listNotes(path);
         if (loaded.length === 0) {
@@ -565,7 +686,7 @@ function App() {
         setNotebookPath(path);
         setNotes(loaded);
         rememberNotebook(path);
-        setStatusMessage(`Opened notebook: ${path}`);
+        setStatusMessage(`${startupWarning}Opened notebook: ${path}`);
       })
       .catch((error) =>
         setStatusMessage(error instanceof Error ? error.toString() : String(error)),
@@ -1186,9 +1307,55 @@ function App() {
     const editor = visualEditorRef.current;
     if (!editor) return;
     editor.innerHTML = activeNoteId
-      ? markdownToHtml(noteMarkdown)
+      ? markdownToVisualHtml(noteMarkdown)
       : '<p class="editor-placeholder">Create or open a notebook to begin.</p>';
+    const pendingSelection = pendingSourceToVisualSelectionRef.current;
+    if (!activeNoteId || pendingSelection?.noteId !== activeNoteId) return;
+    pendingSourceToVisualSelectionRef.current = null;
+    const start = markdownSourceOffsetToTextOffset(
+      noteMarkdown,
+      pendingSelection.start,
+    );
+    const end = markdownSourceOffsetToTextOffset(
+      noteMarkdown,
+      pendingSelection.end,
+    );
+    requestAnimationFrame(() => {
+      if (visualEditorRef.current !== editor) return;
+      savedEditorRangeRef.current = setVisualTextSelection(editor, start, end);
+    });
   }, [activeNoteId, markdownMode]);
+
+  const copyCodeBlock = async (event: ReactMouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest<HTMLButtonElement>(
+      '[data-code-copy-button="true"]',
+    );
+    if (!button || !event.currentTarget.contains(button)) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const code = button.parentElement?.querySelector("pre code");
+    if (!code) {
+      setStatusMessage("Could not find code to copy.");
+      return;
+    }
+
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard access is not available in this environment.");
+      }
+      await navigator.clipboard.writeText(code.textContent ?? "");
+      setStatusMessage("Code copied to clipboard.");
+    } catch (error) {
+      setStatusMessage(
+        `Could not copy code to the clipboard: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
 
   useEffect(() => {
     const editor = visualEditorRef.current;
@@ -1372,13 +1539,203 @@ function App() {
 
   const applyEditorBlock = (block: string) => {
     if (markdownMode) {
-      if (block === "h1") prefixSourceLines("# ");
-      else if (block === "h2") prefixSourceLines("## ");
-      else if (block === "blockquote") prefixSourceLines("> ");
-      else if (block === "pre") replaceSourceSelection("```\n", "\n```");
+      if (block === "h1" || block === "h2" || block === "blockquote") {
+        const source = sourceEditorRef.current;
+        if (!source) return;
+        const result = toggleMarkdownBlockFormat(
+          noteMarkdown,
+          source.selectionStart,
+          source.selectionEnd,
+          block,
+        );
+        setNoteMarkdown(result.markdown);
+        requestAnimationFrame(() => {
+          source.focus();
+          source.setSelectionRange(result.selectionStart, result.selectionEnd);
+        });
+      } else if (block === "pre") {
+        const source = sourceEditorRef.current;
+        if (!source) return;
+        const result = toggleFencedCodeBlock(
+          noteMarkdown,
+          source.selectionStart,
+          source.selectionEnd,
+        );
+        setNoteMarkdown(result.markdown);
+        requestAnimationFrame(() => {
+          source.focus();
+          source.setSelectionRange(result.selectionStart, result.selectionEnd);
+        });
+      }
       return;
     }
-    applyEditorCommand("formatBlock", block);
+    if (block !== "pre") {
+      const editor = visualEditorRef.current;
+      if (!editor) return;
+      const currentSelection = document.getSelection();
+      const currentRange =
+        currentSelection?.rangeCount &&
+        editor.contains(currentSelection.anchorNode) &&
+        editor.contains(currentSelection.focusNode)
+          ? currentSelection.getRangeAt(0).cloneRange()
+          : null;
+      const savedRange = savedEditorRangeRef.current;
+      const rangeToRestore =
+        currentRange ??
+        (savedRange &&
+        editor.contains(savedRange.startContainer) &&
+        editor.contains(savedRange.endContainer)
+          ? savedRange.cloneRange()
+          : null);
+      if (!rangeToRestore) {
+        savedEditorRangeRef.current = null;
+        setStatusMessage("Place the cursor or select text in the note first.");
+        return;
+      }
+
+      editor.focus();
+      currentSelection?.removeAllRanges();
+      currentSelection?.addRange(rangeToRestore);
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      const targetTag =
+        block === "h1" ? "H1" : block === "h2" ? "H2" : "BLOCKQUOTE";
+      const getFormattedBlock = (node: Node | null) => {
+        const element =
+          node instanceof Element ? node : node?.parentElement ?? null;
+        const formattedBlock = element?.closest("h1, h2, blockquote") ?? null;
+        return formattedBlock && editor.contains(formattedBlock)
+          ? formattedBlock
+          : null;
+      };
+      const startBlock = range
+        ? getFormattedBlock(range.startContainer)
+        : null;
+      const endBlock = range ? getFormattedBlock(range.endContainer) : null;
+
+      if (
+        startBlock &&
+        startBlock === endBlock &&
+        startBlock.tagName === targetTag &&
+        range
+      ) {
+        const startOffset = visualTextOffset(
+          editor,
+          range.startContainer,
+          range.startOffset,
+        );
+        const endOffset = visualTextOffset(
+          editor,
+          range.endContainer,
+          range.endOffset,
+        );
+        const children = Array.from(startBlock.childNodes);
+        if (block === "blockquote") {
+          const containsBlockChild = children.some(
+            (child) =>
+              child.nodeType === Node.ELEMENT_NODE &&
+              /^(P|DIV|H[1-6]|BLOCKQUOTE|UL|OL|PRE|TABLE|HR)$/.test(
+                (child as Element).tagName,
+              ),
+          );
+          if (containsBlockChild) {
+            startBlock.replaceWith(...children);
+          } else {
+            const paragraph = document.createElement("p");
+            paragraph.append(...children);
+            startBlock.replaceWith(paragraph);
+          }
+        } else {
+          const paragraph = document.createElement("p");
+          paragraph.append(...children);
+          startBlock.replaceWith(paragraph);
+        }
+        const restoredRange = setVisualTextSelection(
+          editor,
+          startOffset,
+          endOffset,
+        );
+        savedEditorRangeRef.current = restoredRange.cloneRange();
+      } else {
+        document.execCommand("formatBlock", false, block);
+        captureVisualSelection();
+      }
+      setNoteMarkdown(markdownWithInlineAttachmentLinks(editor.innerHTML));
+      return;
+    }
+
+    const editor = visualEditorRef.current;
+    if (!editor) return;
+    const currentSelection = document.getSelection();
+    const currentRange =
+      currentSelection?.rangeCount &&
+      editor.contains(currentSelection.anchorNode) &&
+      editor.contains(currentSelection.focusNode)
+        ? currentSelection.getRangeAt(0).cloneRange()
+        : null;
+    const savedRange = savedEditorRangeRef.current;
+    const rangeToRestore =
+      currentRange ??
+      (savedRange &&
+      editor.contains(savedRange.startContainer) &&
+      editor.contains(savedRange.endContainer)
+        ? savedRange.cloneRange()
+        : null);
+    if (!rangeToRestore) {
+      savedEditorRangeRef.current = null;
+      setStatusMessage("Place the cursor or select text in the note first.");
+      return;
+    }
+
+    editor.focus();
+    currentSelection?.removeAllRanges();
+    currentSelection?.addRange(rangeToRestore);
+    savedEditorRangeRef.current = rangeToRestore.cloneRange();
+    const selection = document.getSelection();
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    const getSelectedPre = (node: Node | null) => {
+      const element =
+        node instanceof Element ? node : node?.parentElement ?? null;
+      return element?.closest("pre") ?? null;
+    };
+    const startPre = range ? getSelectedPre(range.startContainer) : null;
+    const endPre = range ? getSelectedPre(range.endContainer) : null;
+
+    if (startPre && startPre === endPre) {
+      const wrapper = startPre.closest(".code-block") ?? startPre;
+      const content = visualCodeBlockText(startPre).replace(/\n$/, "");
+      const paragraph = document.createElement("p");
+      content.split("\n").forEach((line, index) => {
+        if (index > 0) paragraph.append(document.createElement("br"));
+        if (line) paragraph.append(document.createTextNode(line));
+      });
+      wrapper.replaceWith(paragraph);
+      const caret = document.createRange();
+      caret.selectNodeContents(paragraph);
+      caret.collapse(false);
+      selection?.removeAllRanges();
+      selection?.addRange(caret);
+      savedEditorRangeRef.current = caret.cloneRange();
+    } else {
+      document.execCommand("formatBlock", false, "pre");
+      decorateVisualCodeBlocks(editor);
+    }
+
+    setNoteMarkdown(markdownWithInlineAttachmentLinks(editor.innerHTML));
+    captureVisualSelection();
+  };
+
+  const toggleMarkdownMode = () => {
+    if (markdownMode && activeNoteId && sourceEditorRef.current) {
+      pendingSourceToVisualSelectionRef.current = {
+        noteId: activeNoteId,
+        start: sourceEditorRef.current.selectionStart,
+        end: sourceEditorRef.current.selectionEnd,
+      };
+    } else {
+      pendingSourceToVisualSelectionRef.current = null;
+    }
+    setMarkdownMode((current) => !current);
   };
 
   const moveEditorHistory = (direction: -1 | 1) => {
@@ -1390,7 +1747,7 @@ function App() {
     setNoteMarkdown(next);
     if (!markdownMode && visualEditorRef.current) {
       const editor = visualEditorRef.current;
-      editor.innerHTML = markdownToHtml(next);
+      editor.innerHTML = markdownToVisualHtml(next);
       inlineAttachmentCleanupRef.current?.();
       if (notebookPath && activeNoteId) {
         inlineAttachmentCleanupRef.current = renderNoteAttachments(
@@ -1911,6 +2268,10 @@ function App() {
       setStatusMessage("Create or open a notebook before adding notes.");
       return;
     }
+    if (!activeNoteId) {
+      setStatusMessage("Select a note before adding a sibling from the clipboard.");
+      return;
+    }
 
     try {
       if (!navigator.clipboard) {
@@ -1922,12 +2283,13 @@ function App() {
         return;
       }
 
+      const title = titleFromFirstLine(markdown) ?? "New note";
       await saveCurrentNote();
-      const id = await createNote(notebookPath, "New note", null);
-      await updateNote(notebookPath, id, "New note", markdown);
+      const id = await createSiblingNote(notebookPath, activeNoteId, 1);
+      await updateNote(notebookPath, id, title, markdown);
       await refreshNotes(notebookPath);
       setActiveNoteId(id);
-      setNoteTitle("New note");
+      setNoteTitle(title);
       setNoteMarkdown(markdown);
       setNoteMetadata({});
       setAttachments([]);
@@ -2040,7 +2402,7 @@ function App() {
       await persistNote(notebookPath, activeNoteId, noteTitle, next);
       setNoteMarkdown(next);
       if (!markdownMode && visualEditorRef.current) {
-        visualEditorRef.current.innerHTML = markdownToHtml(next);
+        visualEditorRef.current.innerHTML = markdownToVisualHtml(next);
       }
       const loaded = await listAttachments(notebookPath, activeNoteId);
       setAttachments(loaded);
@@ -2854,7 +3216,7 @@ function App() {
     }
     if (item === "Table") insertTable();
     if (item === "Horizontal Rule") applyEditorCommand("insertHorizontalRule");
-    if (item === "Markdown Source Mode") setMarkdownMode((current) => !current);
+    if (item === "Markdown Source Mode") toggleMarkdownMode();
     if (item === "Reset Zoom (100%)") resetZoom();
     if (item === "About XreePad") {
       setInformationDialog("about");
@@ -2865,51 +3227,134 @@ function App() {
     notes
       .filter((note) => note.parentId === parentId)
       .sort((left, right) => left.sortOrder - right.sortOrder)
-      .map((note) => (
-        <div key={note.id}>
-          <button
-            type="button"
-            data-note-id={note.id}
-            className={`tree-note search-result ${activeNoteId === note.id ? "active" : ""}`}
-            style={{ paddingLeft: `${8 + depth * 16}px` }}
-            onClick={() => selectNote(note)}
-            draggable
-            onDragStart={(event) => {
-              event.dataTransfer.setData("application/x-xreepad-note", note.id);
-              event.dataTransfer.effectAllowed = "move";
-            }}
-            onDragOver={(event) => {
-              event.preventDefault();
-              event.dataTransfer.dropEffect = "move";
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              const movedId = event.dataTransfer.getData("application/x-xreepad-note");
-              if (!movedId || movedId === note.id || !notebookPath) return;
-              const rect = event.currentTarget.getBoundingClientRect();
-              const relative = (event.clientY - rect.top) / rect.height;
-              let parentId = note.parentId;
-              let index = 0;
-              if (relative > 0.25 && relative < 0.75) {
-                parentId = note.id;
-                index = notes.filter((item) => item.parentId === note.id).length;
-              } else {
+      .map((note) => {
+        const hasChildren = notes.some((item) => item.parentId === note.id);
+        const collapsed = collapsedNoteIds.has(note.id);
+        const dropPlacement =
+          treeDropIndicator?.type === "note" &&
+          treeDropIndicator.noteId === note.id
+            ? treeDropIndicator.placement
+            : null;
+        return (
+          <div key={note.id}>
+            <div
+              className={`tree-row${dropPlacement ? ` drop-${dropPlacement}` : ""}`}
+              style={{ marginLeft: `${depth * 16}px` }}
+              onDragOver={(event) => {
+                if (
+                  !Array.from(event.dataTransfer.types).includes(
+                    "application/x-xreepad-note",
+                  )
+                ) {
+                  return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                event.dataTransfer.dropEffect = "move";
+                const rect = event.currentTarget.getBoundingClientRect();
+                const placement = getTreeDropPlacement(
+                  event.clientY,
+                  rect.top,
+                  rect.height,
+                );
+                setTreeDropIndicator((current) =>
+                  current?.type === "note" &&
+                  current.noteId === note.id &&
+                  current.placement === placement
+                    ? current
+                    : { type: "note", noteId: note.id, placement },
+                );
+              }}
+              onDragLeave={(event) => {
+                if (
+                  event.relatedTarget instanceof Node &&
+                  event.currentTarget.contains(event.relatedTarget)
+                ) {
+                  return;
+                }
+                setTreeDropIndicator(null);
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setTreeDropIndicator(null);
+                const movedId = event.dataTransfer.getData(
+                  "application/x-xreepad-note",
+                );
+                if (!movedId || movedId === note.id || !notebookPath) return;
+
+                const rect = event.currentTarget.getBoundingClientRect();
+                const placement = getTreeDropPlacement(
+                  event.clientY,
+                  rect.top,
+                  rect.height,
+                );
+                if (placement === "inside") {
+                  setCollapsedNoteIds((current) => {
+                    if (!current.has(note.id)) return current;
+                    const next = new Set(current);
+                    next.delete(note.id);
+                    return next;
+                  });
+                  void runMoveTo(
+                    movedId,
+                    note.id,
+                    notes.filter((item) => item.parentId === note.id).length,
+                  );
+                  return;
+                }
+
                 const siblings = notes
                   .filter((item) => item.parentId === note.parentId)
                   .sort((left, right) => left.sortOrder - right.sortOrder)
                   .filter((item) => item.id !== movedId);
-                index = siblings.findIndex((item) => item.id === note.id);
-                if (relative >= 0.75) index += 1;
-              }
-              void runMoveTo(movedId, parentId, Math.max(0, index));
-            }}
-          >
-            {(activeNoteId === note.id ? noteTitle : note.title) || "New note"}
-          </button>
-          {noteItems(note.id, depth + 1)}
-        </div>
-      ));
+                let index = siblings.findIndex((item) => item.id === note.id);
+                if (placement === "after") index += 1;
+                void runMoveTo(movedId, note.parentId, Math.max(0, index));
+              }}
+            >
+              {hasChildren ? (
+                <button
+                  type="button"
+                  className="tree-disclosure"
+                  aria-label={`${collapsed ? "Expand" : "Collapse"} ${
+                    (activeNoteId === note.id ? noteTitle : note.title) || "New note"
+                  }`}
+                  aria-expanded={!collapsed}
+                  onClick={() =>
+                    setCollapsedNoteIds((current) => {
+                      const next = new Set(current);
+                      if (next.has(note.id)) next.delete(note.id);
+                      else next.add(note.id);
+                      return next;
+                    })
+                  }
+                >
+                  {collapsed ? ">" : "v"}
+                </button>
+              ) : (
+                <span className="tree-disclosure-spacer" aria-hidden="true" />
+              )}
+              <button
+                type="button"
+                data-note-id={note.id}
+                className={`tree-note search-result ${activeNoteId === note.id ? "active" : ""}`}
+                onClick={() => selectNote(note)}
+                draggable
+                onDragStart={(event) => {
+                  setTreeDropIndicator(null);
+                  event.dataTransfer.setData("application/x-xreepad-note", note.id);
+                  event.dataTransfer.effectAllowed = "move";
+                }}
+                onDragEnd={() => setTreeDropIndicator(null)}
+              >
+                {(activeNoteId === note.id ? noteTitle : note.title) || "New note"}
+              </button>
+            </div>
+            {hasChildren && !collapsed && noteItems(note.id, depth + 1)}
+          </div>
+        );
+      });
 
   return (
     <div className="app-shell">
@@ -3063,7 +3508,8 @@ function App() {
               ? "Switch to visual editor"
               : "Switch to Markdown source"
           }
-          onClick={() => setMarkdownMode((current) => !current)}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={toggleMarkdownMode}
         >
           <img
             className="toolbar-icon"
@@ -3072,18 +3518,19 @@ function App() {
           />
         </button>
         <span className="toolbar-separator" aria-hidden="true" />
-        {activeNoteId && !markdownMode ? (
+        {activeNoteId ? (
           <>
             <button type="button" className="toolbar-button" title="Bold (Ctrl+B)" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("bold")}><img className="toolbar-icon" src="/icons/bold.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Italic (Ctrl+I)" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("italic")}><img className="toolbar-icon" src="/icons/italic.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Strikethrough" aria-label="Strikethrough" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("strikeThrough")}><img className="toolbar-icon" src="/icons/strikethrough.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Heading 1" aria-label="Heading 1" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorBlock("h1")}><img className="toolbar-icon" src="/icons/heading-1.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Heading 2" aria-label="Heading 2" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorBlock("h2")}><img className="toolbar-icon" src="/icons/heading-2.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Quote" aria-label="Quote" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorBlock("blockquote")}><img className="toolbar-icon" src="/icons/quote.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Heading 1" aria-label="Heading 1" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h1")}><img className="toolbar-icon" src="/icons/heading-1.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Heading 2" aria-label="Heading 2" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h2")}><img className="toolbar-icon" src="/icons/heading-2.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Quote" aria-label="Quote" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("blockquote")}><img className="toolbar-icon" src="/icons/quote.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertUnorderedList")}><img className="toolbar-icon" src="/icons/bulleted-list.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertOrderedList")}><img className="toolbar-icon" src="/icons/numbered-list.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Code block" aria-label="Code block" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("formatBlock", "pre")}><img className="toolbar-icon" src="/icons/code-block.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Code block" aria-label="Code block" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("pre")}><img className="toolbar-icon" src="/icons/code-block.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Insert table" aria-label="Insert table" onMouseDown={(event) => event.preventDefault()} onClick={insertTable}><img className="toolbar-icon" src="/icons/table.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Horizontal rule" aria-label="Horizontal rule" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertHorizontalRule")}><img className="toolbar-icon" src="/icons/horizontal-rule.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Undo (Ctrl+Z)" aria-label="Undo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(-1)}><img className="toolbar-icon" src="/icons/undo.svg" alt="" /></button>
             <button type="button" className="toolbar-button" title="Redo (Ctrl+Y)" aria-label="Redo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(1)}><img className="toolbar-icon" src="/icons/redo.svg" alt="" /></button>
           </>
@@ -3106,11 +3553,34 @@ function App() {
           <div
             className="tree-placeholder"
             onDragOver={(event) => {
+              if (
+                !Array.from(event.dataTransfer.types).includes(
+                  "application/x-xreepad-note",
+                )
+              ) {
+                return;
+              }
               event.preventDefault();
               event.dataTransfer.dropEffect = "move";
+              setTreeDropIndicator((current) =>
+                current?.type === "root-end"
+                  ? current
+                  : { type: "root-end" },
+              );
+            }}
+            onDragLeave={(event) => {
+              if (
+                event.relatedTarget instanceof Node &&
+                event.currentTarget.contains(event.relatedTarget)
+              ) {
+                return;
+              }
+              setTreeDropIndicator(null);
             }}
             onDrop={(event) => {
               event.preventDefault();
+              event.stopPropagation();
+              setTreeDropIndicator(null);
               const movedId = event.dataTransfer.getData("application/x-xreepad-note");
               if (!movedId || !notebookPath) return;
               const index = notes.filter((item) => item.parentId === null).length;
@@ -3135,6 +3605,9 @@ function App() {
             ) : (
               notes.length ? noteItems(null) : <p>No notebook opened</p>
             )}
+            {treeDropIndicator?.type === "root-end" ? (
+              <div className="tree-root-drop-indicator" aria-hidden="true" />
+            ) : null}
           </div>
         </aside>
 
@@ -3239,10 +3712,14 @@ function App() {
                   const html = sanitizeRichHtml(
                     event.clipboardData.getData("text/html"),
                   );
-                  if (!html) return;
-                  const markdown = htmlToMarkdown(html);
+                  const plainText = event.clipboardData.getData("text/plain");
+                  const markdown = (html ? htmlToMarkdown(html) : "") || plainText;
                   if (!markdown) return;
                   event.preventDefault();
+                  if (!noteMarkdown.trim()) {
+                    const title = titleFromFirstLine(markdown);
+                    if (title) setNoteTitle(title);
+                  }
                   const source = event.currentTarget;
                   const insertion = insertDroppedPlainText(
                     noteMarkdown,
@@ -3269,6 +3746,7 @@ function App() {
                 aria-label="Note editor"
                 suppressContentEditableWarning
                 onBlur={saveCurrentNoteOnBlur}
+                onClick={copyCodeBlock}
                 onKeyDown={handleVisualEditorKeyDown}
                 onWheel={handleEditorZoomWheel}
                 onKeyUp={captureVisualSelection}
@@ -3354,6 +3832,12 @@ function App() {
                     event.clipboardData.getData("text/html"),
                   );
                   const text = event.clipboardData.getData("text/plain");
+                  const pastedContent = (html ? htmlToMarkdown(html) : "") || text;
+                  if (!html && !text) return;
+                  if (!noteMarkdown.trim()) {
+                    const title = titleFromFirstLine(pastedContent);
+                    if (title) setNoteTitle(title);
+                  }
 
                   visualEditorRef.current?.focus();
                   if (html) {
