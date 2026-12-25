@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -12,7 +13,8 @@ import {
 } from "react";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
+import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import {
   createNotebook,
@@ -39,7 +41,8 @@ import {
   listOllamaModels,
   listTesseractLanguages,
   listWhisperLanguages,
-  moveNoteTo,
+  moveNotesTo,
+  copyNotesTo,
   cleanupAttachments,
   openAttachmentExternally,
   addAttachmentFromBytes,
@@ -105,7 +108,9 @@ import {
 } from "./services/metadata";
 import {
   getNoteSelectionAfterDelete,
+  getTopLevelSelectedNoteIds,
   getTreeDropPlacement,
+  getTreeSelectionRange,
   type TreeDropPlacement,
 } from "./services/note-tree";
 import { titleFromFirstLine } from "./services/note-title";
@@ -125,6 +130,8 @@ type ToolbarAction = {
   disabled?: boolean;
   icon: string;
 };
+
+type ClipboardNotePlacement = "sibling" | "child";
 
 type TableResize = {
   pointerId: number;
@@ -172,6 +179,72 @@ type TreeDropIndicator =
   | { type: "note"; noteId: string; placement: TreeDropPlacement }
   | { type: "root-end" };
 
+type StoredWindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+};
+
+type UiLayoutSettings = {
+  navigationPanelWidth: number;
+  navigationPanelVisible: boolean;
+  attachmentPanelHeight: number;
+  attachmentsExpanded: boolean;
+};
+
+function parseTreeNoteDragData(value: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((noteId) => typeof noteId === "string")
+    ) {
+      return null;
+    }
+    return [...new Set(parsed)];
+  } catch {
+    return null;
+  }
+}
+
+const TREE_NOTE_DRAG_TYPE = "application/x-xreepad-notes";
+const TREE_TEXT_DRAG_TYPES = ["text/plain", "text/html"];
+const MIN_NAVIGATION_PANEL_WIDTH = 220;
+const MIN_DOCUMENT_PANEL_WIDTH = 400;
+const NAVIGATION_RESIZER_WIDTH = 6;
+
+function hasExternalTreeTextDrag(types: ArrayLike<string>): boolean {
+  const availableTypes = Array.from(types).map((type) => type.toLowerCase());
+  return (
+    !availableTypes.includes(TREE_NOTE_DRAG_TYPE) &&
+    !availableTypes.includes("files") &&
+    TREE_TEXT_DRAG_TYPES.some((type) => availableTypes.includes(type))
+  );
+}
+
+function readStoredWindowBounds(value: unknown): StoredWindowBounds | null {
+  if (!isRecord(value)) return null;
+  const { x, y, width, height, maximized } = value;
+  if (
+    typeof x !== "number" ||
+    !Number.isFinite(x) ||
+    typeof y !== "number" ||
+    !Number.isFinite(y) ||
+    typeof width !== "number" ||
+    !Number.isFinite(width) ||
+    width < 400 ||
+    typeof height !== "number" ||
+    !Number.isFinite(height) ||
+    height < 300 ||
+    typeof maximized !== "boolean"
+  ) {
+    return null;
+  }
+  return { x, y, width, height, maximized };
+}
+
 const menuLabels = ["File", "Edit", "Notes", "Format", "Insert", "View", "Help"];
 const menuItems: Record<string, string[]> = {
   File: ["Save Note", "New Notebook", "Open Notebook", "Export Notebook", "Restore Notebook", "Exit"],
@@ -179,7 +252,7 @@ const menuItems: Record<string, string[]> = {
   Notes: ["New Note", "Add Note from Clipboard", "New Child Note", "New Sibling Above", "New Sibling Below", "Move Up", "Move Down", "Indent", "Outdent", "Delete", "Attach File"],
   Format: ["Bold", "Italic", "Strikethrough", "Heading 1", "Heading 2", "Quote", "Bulleted List", "Numbered List", "Code Block"],
   Insert: ["Link", "Table", "Horizontal Rule"],
-  View: ["Markdown Source Mode", "Reset Zoom (100%)"],
+  View: ["Toggle Notebook Tree", "Markdown Source Mode", "Reset Zoom (100%)"],
   Help: ["About XreePad"],
 };
 
@@ -210,12 +283,12 @@ const toolbarActions: ToolbarAction[] = [
   { label: "Export notebook", icon: "notebook-open.svg" },
   { label: "Restore notebook", icon: "notebook-new.svg" },
   { label: "New note", icon: "note-new.svg", shortcut: "Ctrl+N" },
+  { label: "New child", icon: "note-child.svg", shortcut: "Ctrl+Shift+N" },
   {
     label: "Add note from clipboard",
     icon: "note-clipboard.svg",
     shortcut: "Ctrl+Shift+V",
   },
-  { label: "New child", icon: "note-child.svg", shortcut: "Ctrl+Shift+N" },
   { label: "Sibling above", icon: "sibling-above.svg", shortcut: "Ctrl+Enter" },
   { label: "Sibling below", icon: "sibling-below.svg", shortcut: "Enter" },
   { label: "Move up", icon: "move-up.svg", shortcut: "Ctrl+Up" },
@@ -295,8 +368,10 @@ function visualTextOffset(editor: HTMLDivElement, node: Node, offset: number): n
 }
 
 function App() {
+  const workspaceRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const clipboardComboRef = useRef<HTMLDivElement>(null);
   const visualEditorRef = useRef<HTMLDivElement>(null);
   const sourceEditorRef = useRef<HTMLTextAreaElement>(null);
   const savedEditorRangeRef = useRef<Range | null>(null);
@@ -314,6 +389,7 @@ function App() {
   const savedSourceSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const closeCleanupInProgressRef = useRef(false);
   const pendingTreeFocusRef = useRef<string | null>(null);
+  const treeSelectionAnchorRef = useRef<string | null>(null);
   const noteSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const attachmentDropQueueRef = useRef<Promise<void>>(Promise.resolve());
   const metadataSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -354,6 +430,8 @@ function App() {
     (path: string, noteId: string, title: string, markdown: string) => Promise<void>
   >(() => Promise.resolve());
   const [searchQuery, setSearchQuery] = useState("");
+  const [navigationPanelWidth, setNavigationPanelWidth] = useState(280);
+  const [navigationPanelVisible, setNavigationPanelVisible] = useState(true);
   const [markdownMode, setMarkdownMode] = useState(false);
   const [tableDialogOpen, setTableDialogOpen] = useState(false);
   const [tableColumns, setTableColumns] = useState("3");
@@ -374,6 +452,9 @@ function App() {
   const [fileDragOverEditor, setFileDragOverEditor] = useState(false);
   const [notebookPath, setNotebookPath] = useState<string | null>(null);
   const [notes, setNotes] = useState<NoteDto[]>([]);
+  const [selectedTreeNoteIds, setSelectedTreeNoteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [treeDropIndicator, setTreeDropIndicator] =
     useState<TreeDropIndicator | null>(null);
   const [collapsedNoteIds, setCollapsedNoteIds] = useState<Set<string>>(
@@ -408,6 +489,95 @@ function App() {
     "Create or open a notebook to begin.",
   );
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [clipboardMenuOpen, setClipboardMenuOpen] = useState(false);
+  const [clipboardMenuPosition, setClipboardMenuPosition] = useState({
+    top: 0,
+    left: 0,
+  });
+  const [clipboardNotePlacement, setClipboardNotePlacement] =
+    useState<ClipboardNotePlacement>("sibling");
+  const getMaximumNavigationPanelWidth = () =>
+    Math.max(
+      MIN_NAVIGATION_PANEL_WIDTH,
+      (workspaceRef.current?.clientWidth ?? window.innerWidth) -
+        NAVIGATION_RESIZER_WIDTH -
+        MIN_DOCUMENT_PANEL_WIDTH,
+    );
+  const resizeNavigationPanel = (width: number) => {
+    setNavigationPanelWidth(
+      Math.max(
+        MIN_NAVIGATION_PANEL_WIDTH,
+        Math.min(width, getMaximumNavigationPanelWidth()),
+      ),
+    );
+  };
+  const uiLayoutRef = useRef<UiLayoutSettings>({
+    navigationPanelWidth,
+    navigationPanelVisible,
+    attachmentPanelHeight,
+    attachmentsExpanded,
+  });
+  uiLayoutRef.current = {
+    navigationPanelWidth,
+    navigationPanelVisible,
+    attachmentPanelHeight,
+    attachmentsExpanded,
+  };
+  const windowBoundsRef = useRef<StoredWindowBounds | null>(null);
+  const uiSettingsLoadedRef = useRef(false);
+  const windowStateReadyRef = useRef(false);
+  const uiSettingsSaveTimeoutRef = useRef<number | null>(null);
+  const uiSettingsSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const persistUiSettingsRef = useRef<() => Promise<void>>(
+    () => Promise.resolve(),
+  );
+  const persistUiSettings = () => {
+    const save = uiSettingsSaveQueueRef.current.then(async () => {
+      await settingsLoadPromiseRef.current;
+      const currentWindow = getCurrentWindow();
+      const maximized = await currentWindow.isMaximized();
+      let bounds = windowBoundsRef.current;
+      if (!maximized || !bounds) {
+        const [position, size] = await Promise.all([
+          currentWindow.outerPosition(),
+          currentWindow.innerSize(),
+        ]);
+        bounds = {
+          x: position.x,
+          y: position.y,
+          width: size.width,
+          height: size.height,
+          maximized,
+        };
+        windowBoundsRef.current = bounds;
+      }
+      const existing = await getSettings();
+      await saveSettings({
+        ...existing,
+        "ui/layout": uiLayoutRef.current,
+        "ui/windowBounds": { ...bounds, maximized },
+      });
+    });
+    uiSettingsSaveQueueRef.current = save.catch(() => undefined);
+    return save;
+  };
+  persistUiSettingsRef.current = persistUiSettings;
+  const scheduleUiSettingsSave = () => {
+    if (!uiSettingsLoadedRef.current || !windowStateReadyRef.current) return;
+    if (uiSettingsSaveTimeoutRef.current !== null) {
+      window.clearTimeout(uiSettingsSaveTimeoutRef.current);
+    }
+    uiSettingsSaveTimeoutRef.current = window.setTimeout(() => {
+      uiSettingsSaveTimeoutRef.current = null;
+      void persistUiSettingsRef.current().catch((error) =>
+        setStatusMessage(
+          `Could not save window and panel settings: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      );
+    }, 400);
+  };
   const [recentNotebooks, setRecentNotebooks] = useState<string[]>([]);
   const [ollamaModel, setOllamaModel] = useState("");
   const [ollamaUrl, setOllamaUrl] = useState("http://127.0.0.1:11434");
@@ -417,6 +587,27 @@ function App() {
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [preferencesError, setPreferencesError] = useState("");
   const [preferencesSaving, setPreferencesSaving] = useState(false);
+
+  useEffect(() => {
+    if (!clipboardMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !clipboardComboRef.current?.contains(event.target)
+      ) {
+        setClipboardMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setClipboardMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [clipboardMenuOpen]);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [whisperLanguages, setWhisperLanguages] = useState<string[]>(["en", "id"]);
   const [tesseractLanguages, setTesseractLanguages] = useState<string[]>([]);
@@ -610,6 +801,29 @@ function App() {
     settingsLoadPromiseRef.current = getSettings()
       .then((settings): Record<string, unknown> => {
         setRecentNotebooks(getRecentNotebookPaths(settings).slice(0, 10));
+        if (isRecord(settings["ui/layout"])) {
+          const layout = settings["ui/layout"];
+          if (typeof layout.navigationPanelWidth === "number") {
+            resizeNavigationPanel(layout.navigationPanelWidth);
+          }
+          if (typeof layout.navigationPanelVisible === "boolean") {
+            setNavigationPanelVisible(layout.navigationPanelVisible);
+          }
+          if (typeof layout.attachmentPanelHeight === "number") {
+            setAttachmentPanelHeight(
+              Math.max(
+                100,
+                Math.min(
+                  Math.round(window.innerHeight * 0.6),
+                  layout.attachmentPanelHeight,
+                ),
+              ),
+            );
+          }
+          if (typeof layout.attachmentsExpanded === "boolean") {
+            setAttachmentsExpanded(layout.attachmentsExpanded);
+          }
+        }
         if (typeof settings["ai/ollamaModel"] === "string") {
           const savedModel = settings["ai/ollamaModel"].trim();
           ollamaModelRef.current = savedModel;
@@ -628,6 +842,7 @@ function App() {
         if (typeof settings["ai/ocrLanguage"] === "string") {
           setOcrLanguage(settings["ai/ocrLanguage"]);
         }
+        uiSettingsLoadedRef.current = true;
         return settings;
       })
       .catch((error): Record<string, unknown> => {
@@ -635,8 +850,112 @@ function App() {
           error instanceof Error ? error.toString() : String(error);
         settingsLoadErrorRef.current = message;
         setStatusMessage(message);
+        uiSettingsLoadedRef.current = true;
         return {};
       });
+  }, []);
+
+  useEffect(() => {
+    if (!uiSettingsLoadedRef.current || !windowStateReadyRef.current) return;
+    if (uiSettingsSaveTimeoutRef.current !== null) {
+      window.clearTimeout(uiSettingsSaveTimeoutRef.current);
+    }
+    uiSettingsSaveTimeoutRef.current = window.setTimeout(() => {
+      uiSettingsSaveTimeoutRef.current = null;
+      void persistUiSettingsRef.current().catch((error) =>
+        setStatusMessage(
+          `Could not save panel settings: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      );
+    }, 350);
+    return () => {
+      if (uiSettingsSaveTimeoutRef.current !== null) {
+        window.clearTimeout(uiSettingsSaveTimeoutRef.current);
+        uiSettingsSaveTimeoutRef.current = null;
+      }
+    };
+  }, [
+    navigationPanelWidth,
+    navigationPanelVisible,
+    attachmentPanelHeight,
+    attachmentsExpanded,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlistenMoved: (() => void) | undefined;
+    let unlistenResized: (() => void) | undefined;
+    const restoreAndListen = async () => {
+      const settings = await settingsLoadPromiseRef.current;
+      const currentWindow = getCurrentWindow();
+      const savedBounds = readStoredWindowBounds(settings["ui/windowBounds"]);
+      if (savedBounds) {
+        const monitors = await availableMonitors();
+        let { x, y, width, height } = savedBounds;
+        const intersectsMonitor = monitors.some((monitor) => {
+          const area = monitor.workArea;
+          return (
+            x < area.position.x + area.size.width &&
+            x + width > area.position.x &&
+            y < area.position.y + area.size.height &&
+            y + height > area.position.y
+          );
+        });
+        if (!intersectsMonitor && monitors.length) {
+          const area = monitors[0].workArea;
+          width = Math.min(width, area.size.width);
+          height = Math.min(height, area.size.height);
+          x = Math.round(
+            area.position.x + (area.size.width - width) / 2,
+          );
+          y = Math.round(
+            area.position.y + (area.size.height - height) / 2,
+          );
+        }
+        windowBoundsRef.current = { ...savedBounds, x, y, width, height };
+        await currentWindow.setSize(new PhysicalSize(width, height));
+        await currentWindow.setPosition(new PhysicalPosition(x, y));
+        if (savedBounds.maximized) await currentWindow.maximize();
+      } else {
+        const [position, size, maximized] = await Promise.all([
+          currentWindow.outerPosition(),
+          currentWindow.innerSize(),
+          currentWindow.isMaximized(),
+        ]);
+        windowBoundsRef.current = {
+          x: position.x,
+          y: position.y,
+          width: size.width,
+          height: size.height,
+          maximized,
+        };
+      }
+      if (cancelled) return;
+      windowStateReadyRef.current = true;
+      unlistenMoved = await currentWindow.onMoved(scheduleUiSettingsSave);
+      unlistenResized = await currentWindow.onResized(scheduleUiSettingsSave);
+      scheduleUiSettingsSave();
+      if (cancelled) {
+        unlistenMoved();
+        unlistenResized();
+      }
+    };
+    void restoreAndListen().catch((error) => {
+      windowStateReadyRef.current = true;
+      setStatusMessage(
+        `Could not restore window position and size: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      scheduleUiSettingsSave();
+    });
+    return () => {
+      cancelled = true;
+      unlistenMoved?.();
+      unlistenResized?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -664,7 +983,7 @@ function App() {
         if (cancelled) return;
         let loaded = await listNotes(path);
         if (loaded.length === 0) {
-          const id = await createNote(path, "New note", null);
+          const id = await createNote(path, "", null);
           loaded = await listNotes(path);
           const created = loaded.find((note) => note.id === id);
           if (created) {
@@ -828,26 +1147,49 @@ function App() {
     }
   };
 
-  const runMoveTo = async (
-    noteId: string,
+  const runTreeDrop = async (
+    noteIds: string[],
     parentId: string | null,
     index: number,
+    copy: boolean,
   ) => {
-    if (!notebookPath || !activeNoteId) return;
+    if (!notebookPath || noteIds.length === 0) return;
     const path = notebookPath;
+    let operationCompleted = false;
     try {
       await saveCurrentNote();
-      const changed = await moveNoteTo(path, noteId, parentId, index);
-      if (!changed) {
-        setStatusMessage("Note position did not change.");
-        return;
+      if (copy) {
+        const copiedIds = await copyNotesTo(path, noteIds, parentId, index);
+        operationCompleted = true;
+        pendingTreeFocusRef.current = copiedIds[0] ?? null;
+        treeSelectionAnchorRef.current = copiedIds[0] ?? null;
+        await refreshNotes(path);
+        setSelectedTreeNoteIds(new Set(copiedIds));
+        setStatusMessage(
+          `Copied ${copiedIds.length} ${copiedIds.length === 1 ? "note" : "notes"}.`,
+        );
+      } else {
+        const changed = await moveNotesTo(path, noteIds, parentId, index);
+        if (!changed) {
+          setStatusMessage("Selected notes are already at that position.");
+          return;
+        }
+        operationCompleted = true;
+        pendingTreeFocusRef.current = activeNoteId;
+        await refreshNotes(path);
+        setSelectedTreeNoteIds(new Set(noteIds));
+        setStatusMessage(
+          `Moved ${noteIds.length} ${noteIds.length === 1 ? "note" : "notes"}.`,
+        );
       }
-      pendingTreeFocusRef.current = activeNoteId;
-      await refreshNotes(path);
     } catch (error) {
       pendingTreeFocusRef.current = null;
+      setTreeDropIndicator(null);
+      const message = error instanceof Error ? error.message : String(error);
       setStatusMessage(
-        `Could not move note: ${error instanceof Error ? error.message : String(error)}`,
+        operationCompleted
+          ? `Notes were ${copy ? "copied" : "moved"}, but the tree could not be refreshed: ${message}`
+          : `Could not ${copy ? "copy" : "move"} notes: ${message}`,
       );
     }
   };
@@ -892,6 +1234,11 @@ function App() {
         closeCleanupInProgressRef.current = true;
         try {
           await saveAndCleanCurrentNotebookRef.current();
+          if (uiSettingsSaveTimeoutRef.current !== null) {
+            window.clearTimeout(uiSettingsSaveTimeoutRef.current);
+            uiSettingsSaveTimeoutRef.current = null;
+          }
+          await persistUiSettingsRef.current();
           await getCurrentWindow().destroy();
         } catch (error) {
           setStatusMessage(
@@ -917,6 +1264,8 @@ function App() {
     const loaded = await listNotes(result);
     setNotebookPath(result);
     setNotes(loaded);
+    setSelectedTreeNoteIds(new Set());
+    treeSelectionAnchorRef.current = null;
     if (loaded.length) {
       const first = loaded[0];
       setActiveNoteId(first.id);
@@ -947,7 +1296,7 @@ function App() {
         const result = await createNotebook(path);
         let loaded = await listNotes(result);
         if (loaded.length === 0) {
-          const id = await createNote(result, "New note", null);
+          const id = await createNote(result, "", null);
           loaded = await listNotes(result);
           const created = loaded.find((note) => note.id === id);
           if (created) {
@@ -960,6 +1309,8 @@ function App() {
         }
         setNotebookPath(result);
         setNotes(loaded);
+        setSelectedTreeNoteIds(new Set());
+        treeSelectionAnchorRef.current = null;
         rememberNotebook(result);
         setStatusMessage(`Opened notebook: ${result}`);
       }
@@ -2248,12 +2599,12 @@ function App() {
       await saveCurrentNote();
       const id = await createNote(
         notebookPath,
-        "New note",
+        "",
         child ? activeNoteId : null,
       );
       await refreshNotes(notebookPath);
       setActiveNoteId(id);
-      setNoteTitle("New note");
+      setNoteTitle("");
       setNoteMarkdown("");
       setNoteMetadata({});
       setAttachments([]);
@@ -2263,13 +2614,15 @@ function App() {
     }
   };
 
-  const createNoteFromClipboard = async () => {
+  const createNoteFromClipboard = async (
+    placement: ClipboardNotePlacement = "sibling",
+  ) => {
     if (!notebookPath) {
       setStatusMessage("Create or open a notebook before adding notes.");
       return;
     }
     if (!activeNoteId) {
-      setStatusMessage("Select a note before adding a sibling from the clipboard.");
+      setStatusMessage("Select a note before adding a note from the clipboard.");
       return;
     }
 
@@ -2285,19 +2638,285 @@ function App() {
 
       const title = titleFromFirstLine(markdown) ?? "New note";
       await saveCurrentNote();
-      const id = await createSiblingNote(notebookPath, activeNoteId, 1);
+      const id =
+        placement === "sibling"
+          ? await createSiblingNote(notebookPath, activeNoteId, 1)
+          : await createNote(notebookPath, title, activeNoteId);
       await updateNote(notebookPath, id, title, markdown);
       await refreshNotes(notebookPath);
+      setStatusMessage(
+        `Added a new ${placement} note from the clipboard.`,
+      );
+    } catch (error) {
+      setStatusMessage(
+        `Could not create a note from the clipboard: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  const createNoteFromTreeTextDrop = async (
+    event: ReactDragEvent<HTMLDivElement>,
+    parentId: string | null,
+    index: number,
+  ) => {
+    if (!notebookPath) {
+      setStatusMessage("Create or open a notebook before adding notes.");
+      return;
+    }
+
+    try {
+      const html = sanitizeRichHtml(event.dataTransfer.getData("text/html"));
+      const plainText = event.dataTransfer.getData("text/plain");
+      const markdown =
+        (html ? htmlToMarkdown(html) : "") ||
+        plainText ||
+        readDroppedPlainText(event.dataTransfer);
+      if (!markdown.trim()) {
+        setStatusMessage("The dragged text is empty.");
+        return;
+      }
+
+      const title = titleFromFirstLine(markdown) ?? "New note";
+      await saveCurrentNote();
+      const id = await createNote(notebookPath, title, parentId);
+      await updateNote(notebookPath, id, title, markdown);
+      await moveNotesTo(notebookPath, [id], parentId, index);
+      if (parentId) {
+        setCollapsedNoteIds((current) => {
+          if (!current.has(parentId)) return current;
+          const next = new Set(current);
+          next.delete(parentId);
+          return next;
+        });
+      }
+      pendingTreeFocusRef.current = id;
+      treeSelectionAnchorRef.current = id;
       setActiveNoteId(id);
       setNoteTitle(title);
       setNoteMarkdown(markdown);
       setNoteMetadata({});
       setAttachments([]);
+      setSelectedTreeNoteIds(new Set([id]));
+      await refreshNotes(notebookPath);
       focusNewNoteTitle();
-      setStatusMessage("Added a new note from the clipboard.");
+      setStatusMessage(`Created a ${parentId ? "child" : "sibling"} note from dragged text.`);
     } catch (error) {
       setStatusMessage(
-        `Could not create a note from the clipboard: ${
+        `Could not create a note from dragged text: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  const copyEditorSelection = async () => {
+    if (!activeNoteId) return;
+    try {
+      let selectedText = "";
+      if (markdownMode) {
+        const source = sourceEditorRef.current;
+        if (source) {
+          selectedText = source.value.slice(
+            source.selectionStart,
+            source.selectionEnd,
+          );
+        }
+      } else {
+        const editor = visualEditorRef.current;
+        const selection = document.getSelection();
+        const range =
+          selection?.rangeCount &&
+          editor?.contains(selection.anchorNode) &&
+          editor.contains(selection.focusNode)
+            ? selection.getRangeAt(0)
+            : savedEditorRangeRef.current;
+        if (range && editor?.contains(range.startContainer)) {
+          selectedText = range.toString();
+        }
+      }
+
+      if (!selectedText) {
+        setStatusMessage("Select text in the note before copying.");
+        return;
+      }
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard access is not available in this environment.");
+      }
+      await navigator.clipboard.writeText(selectedText);
+      setStatusMessage("Text copied to clipboard.");
+    } catch (error) {
+      setStatusMessage(
+        `Could not copy text to the clipboard: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  const cutEditorSelection = async () => {
+    if (!activeNoteId) return;
+    try {
+      let selectedText = "";
+      let sourceSelection: { value: string; start: number; end: number } | null =
+        null;
+      let visualSelection: {
+        editor: HTMLDivElement;
+        html: string;
+        range: Range;
+      } | null = null;
+
+      if (markdownMode) {
+        const source = sourceEditorRef.current;
+        if (source) {
+          const start = source.selectionStart;
+          const end = source.selectionEnd;
+          selectedText = source.value.slice(start, end);
+          sourceSelection = { value: source.value, start, end };
+        }
+      } else {
+        const editor = visualEditorRef.current;
+        const selection = document.getSelection();
+        const range =
+          selection?.rangeCount &&
+          editor?.contains(selection.anchorNode) &&
+          editor.contains(selection.focusNode)
+            ? selection.getRangeAt(0)
+            : savedEditorRangeRef.current;
+        if (range && editor?.contains(range.startContainer)) {
+          selectedText = range.toString();
+          visualSelection = {
+            editor,
+            html: editor.innerHTML,
+            range: range.cloneRange(),
+          };
+        }
+      }
+
+      if (!selectedText) {
+        setStatusMessage("Select text in the note before cutting.");
+        return;
+      }
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard access is not available in this environment.");
+      }
+      await navigator.clipboard.writeText(selectedText);
+
+      if (sourceSelection) {
+        const source = sourceEditorRef.current;
+        if (!source || source.value !== sourceSelection.value) {
+          setStatusMessage("Text copied, but the note changed before it could be cut.");
+          return;
+        }
+        const { value, start, end } = sourceSelection;
+        const next = value.slice(0, start) + value.slice(end);
+        setNoteMarkdown(next);
+        requestAnimationFrame(() => {
+          source.focus();
+          source.setSelectionRange(start, start);
+        });
+      } else if (visualSelection) {
+        const { editor, html, range } = visualSelection;
+        if (editor.innerHTML !== html) {
+          setStatusMessage("Text copied, but the note changed before it could be cut.");
+          return;
+        }
+        editor.focus();
+        const selection = document.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        range.deleteContents();
+        range.collapse(true);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        setNoteMarkdown(markdownWithInlineAttachmentLinks(editor.innerHTML));
+        captureVisualSelection();
+      }
+      setStatusMessage("Text cut to clipboard.");
+    } catch (error) {
+      setStatusMessage(
+        `Could not cut text to the clipboard: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  const pasteClipboardText = async () => {
+    if (!activeNoteId) return;
+    try {
+      if (!navigator.clipboard?.readText) {
+        throw new Error("Clipboard access is not available in this environment.");
+      }
+
+      if (markdownMode) {
+        const source = sourceEditorRef.current;
+        if (!source) return;
+        const start = source.selectionStart;
+        const end = source.selectionEnd;
+        const text = await navigator.clipboard.readText();
+        if (!text) return;
+        const insertion = insertDroppedPlainText(
+          source.value,
+          start,
+          end,
+          text,
+        );
+        setNoteMarkdown(insertion.content);
+        requestAnimationFrame(() => {
+          source.focus();
+          source.setSelectionRange(insertion.caret, insertion.caret);
+        });
+      } else {
+        const editor = visualEditorRef.current;
+        if (!editor) return;
+        const selection = document.getSelection();
+        const currentRange =
+          selection?.rangeCount &&
+          editor.contains(selection.anchorNode) &&
+          editor.contains(selection.focusNode)
+            ? selection.getRangeAt(0).cloneRange()
+            : null;
+        const savedRange = savedEditorRangeRef.current;
+        const rangeToRestore =
+          currentRange ??
+          (savedRange && editor.contains(savedRange.startContainer)
+            ? savedRange.cloneRange()
+            : null);
+        const text = await navigator.clipboard.readText();
+        if (!text) return;
+
+        editor.focus();
+        if (rangeToRestore) {
+          selection?.removeAllRanges();
+          selection?.addRange(rangeToRestore);
+        } else {
+          const endRange = document.createRange();
+          endRange.selectNodeContents(editor);
+          endRange.collapse(false);
+          selection?.removeAllRanges();
+          selection?.addRange(endRange);
+        }
+        if (!document.execCommand("insertText", false, text)) {
+          const range = selection?.rangeCount
+            ? selection.getRangeAt(0)
+            : document.createRange();
+          range.deleteContents();
+          const textNode = document.createTextNode(text);
+          range.insertNode(textNode);
+          range.setStartAfter(textNode);
+          range.collapse(true);
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        }
+        setNoteMarkdown(markdownWithInlineAttachmentLinks(editor.innerHTML));
+        captureVisualSelection();
+      }
+      setStatusMessage("Pasted clipboard text into the note.");
+    } catch (error) {
+      setStatusMessage(
+        `Could not paste text from the clipboard: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -2312,9 +2931,10 @@ function App() {
     try {
       await saveCurrentNote();
       const id = await createSiblingNote(notebookPath, activeNoteId, offset);
+      await updateNote(notebookPath, id, "", "");
       await refreshNotes(notebookPath);
       setActiveNoteId(id);
-      setNoteTitle("New note");
+      setNoteTitle("");
       setNoteMarkdown("");
       setNoteMetadata({});
       setAttachments([]);
@@ -2362,6 +2982,19 @@ function App() {
       return;
     }
     setNotes(remainingNotes);
+    setSelectedTreeNoteIds((current) => {
+      const remainingIds = new Set(remainingNotes.map((note) => note.id));
+      const next = new Set(
+        Array.from(current).filter((noteId) => remainingIds.has(noteId)),
+      );
+      if (
+        treeSelectionAnchorRef.current &&
+        !remainingIds.has(treeSelectionAnchorRef.current)
+      ) {
+        treeSelectionAnchorRef.current = null;
+      }
+      return next;
+    });
 
     const selectedNote = remainingNotes.find((note) => note.id === nextNoteId);
     if (!selectedNote) return;
@@ -3106,6 +3739,10 @@ function App() {
 
   const handleMenuAction = async (item: string) => {
     setOpenMenu(null);
+    if (item === "Toggle Notebook Tree") {
+      setNavigationPanelVisible((visible) => !visible);
+      return;
+    }
     if (item === "Save Note") {
       if (notebookPath && activeNoteId) {
         await persistNote(notebookPath, activeNoteId, noteTitle, noteMarkdown)
@@ -3223,6 +3860,48 @@ function App() {
     }
   };
 
+  const handleTreeNoteClick = (
+    note: NoteDto,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) => {
+    const visibleNoteIds = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        ".tree-placeholder .tree-note[data-note-id]",
+      ),
+    ).map((button) => button.dataset.noteId ?? "");
+    const anchorId = treeSelectionAnchorRef.current;
+    if (event.shiftKey && anchorId && visibleNoteIds.includes(anchorId)) {
+      setSelectedTreeNoteIds(
+        new Set(getTreeSelectionRange(visibleNoteIds, anchorId, note.id)),
+      );
+    } else if (event.ctrlKey || event.metaKey) {
+      treeSelectionAnchorRef.current = note.id;
+      setSelectedTreeNoteIds((current) => {
+        const next = new Set(current);
+        if (next.has(note.id)) next.delete(note.id);
+        else next.add(note.id);
+        return next;
+      });
+    } else {
+      treeSelectionAnchorRef.current = note.id;
+      setSelectedTreeNoteIds(new Set([note.id]));
+    }
+    void selectNote(note);
+  };
+
+  const dropTargetsDraggedBranch = (targetId: string, noteIds: string[]) => {
+    const selected = new Set(noteIds);
+    const notesById = new Map(notes.map((note) => [note.id, note]));
+    let currentId: string | null = targetId;
+    const visited = new Set<string>();
+    while (currentId && !visited.has(currentId)) {
+      if (selected.has(currentId)) return true;
+      visited.add(currentId);
+      currentId = notesById.get(currentId)?.parentId ?? null;
+    }
+    return false;
+  };
+
   const noteItems = (parentId: string | null, depth = 0): ReactNode =>
     notes
       .filter((note) => note.parentId === parentId)
@@ -3241,16 +3920,19 @@ function App() {
               className={`tree-row${dropPlacement ? ` drop-${dropPlacement}` : ""}`}
               style={{ marginLeft: `${depth * 16}px` }}
               onDragOver={(event) => {
-                if (
-                  !Array.from(event.dataTransfer.types).includes(
-                    "application/x-xreepad-note",
-                  )
-                ) {
+                const types = Array.from(event.dataTransfer.types);
+                const isNoteDrag = types.includes(TREE_NOTE_DRAG_TYPE);
+                const isTextDrag = hasExternalTreeTextDrag(types);
+                if (!isNoteDrag && !isTextDrag) {
                   return;
                 }
                 event.preventDefault();
                 event.stopPropagation();
-                event.dataTransfer.dropEffect = "move";
+                event.dataTransfer.dropEffect = isTextDrag
+                  ? "copy"
+                  : event.ctrlKey || event.metaKey
+                    ? "copy"
+                    : "move";
                 const rect = event.currentTarget.getBoundingClientRect();
                 const placement = getTreeDropPlacement(
                   event.clientY,
@@ -3278,10 +3960,60 @@ function App() {
                 event.preventDefault();
                 event.stopPropagation();
                 setTreeDropIndicator(null);
-                const movedId = event.dataTransfer.getData(
-                  "application/x-xreepad-note",
+                if (
+                  hasExternalTreeTextDrag(event.dataTransfer.types) &&
+                  !Array.from(event.dataTransfer.types).includes(
+                    TREE_NOTE_DRAG_TYPE,
+                  )
+                ) {
+                  if (!notebookPath) return;
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const placement = getTreeDropPlacement(
+                    event.clientY,
+                    rect.top,
+                    rect.height,
+                  );
+                  if (placement === "inside") {
+                    const childIndex = notes.filter(
+                      (item) => item.parentId === note.id,
+                    ).length;
+                    void createNoteFromTreeTextDrop(
+                      event,
+                      note.id,
+                      childIndex,
+                    );
+                    return;
+                  }
+                  const siblings = notes
+                    .filter((item) => item.parentId === note.parentId)
+                    .sort((left, right) => left.sortOrder - right.sortOrder);
+                  const targetIndex = siblings.findIndex(
+                    (item) => item.id === note.id,
+                  );
+                  if (targetIndex < 0) return;
+                  void createNoteFromTreeTextDrop(
+                    event,
+                    note.parentId,
+                    placement === "after" ? targetIndex + 1 : targetIndex,
+                  );
+                  return;
+                }
+                const draggedNoteIds = parseTreeNoteDragData(
+                  event.dataTransfer.getData(TREE_NOTE_DRAG_TYPE),
                 );
-                if (!movedId || movedId === note.id || !notebookPath) return;
+                if (!draggedNoteIds) {
+                  setStatusMessage("Could not read the dragged note selection.");
+                  return;
+                }
+                const rootNoteIds = getTopLevelSelectedNoteIds(
+                  notes,
+                  draggedNoteIds,
+                );
+                if (!rootNoteIds.length || !notebookPath) return;
+                if (dropTargetsDraggedBranch(note.id, rootNoteIds)) {
+                  setStatusMessage("A note cannot be dropped into its own subtree.");
+                  return;
+                }
 
                 const rect = event.currentTarget.getBoundingClientRect();
                 const placement = getTreeDropPlacement(
@@ -3289,6 +4021,7 @@ function App() {
                   rect.top,
                   rect.height,
                 );
+                const copy = event.ctrlKey || event.metaKey;
                 if (placement === "inside") {
                   setCollapsedNoteIds((current) => {
                     if (!current.has(note.id)) return current;
@@ -3296,21 +4029,22 @@ function App() {
                     next.delete(note.id);
                     return next;
                   });
-                  void runMoveTo(
-                    movedId,
-                    note.id,
-                    notes.filter((item) => item.parentId === note.id).length,
-                  );
+                  const children = notes
+                    .filter((item) => item.parentId === note.id)
+                    .filter((item) => copy || !rootNoteIds.includes(item.id))
+                    .sort((left, right) => left.sortOrder - right.sortOrder);
+                  void runTreeDrop(rootNoteIds, note.id, children.length, copy);
                   return;
                 }
 
                 const siblings = notes
                   .filter((item) => item.parentId === note.parentId)
                   .sort((left, right) => left.sortOrder - right.sortOrder)
-                  .filter((item) => item.id !== movedId);
+                  .filter((item) => copy || !rootNoteIds.includes(item.id));
                 let index = siblings.findIndex((item) => item.id === note.id);
+                if (index < 0) return;
                 if (placement === "after") index += 1;
-                void runMoveTo(movedId, note.parentId, Math.max(0, index));
+                void runTreeDrop(rootNoteIds, note.parentId, index, copy);
               }}
             >
               {hasChildren ? (
@@ -3338,13 +4072,24 @@ function App() {
               <button
                 type="button"
                 data-note-id={note.id}
-                className={`tree-note search-result ${activeNoteId === note.id ? "active" : ""}`}
-                onClick={() => selectNote(note)}
+                className={`tree-note search-result${activeNoteId === note.id ? " active" : ""}${selectedTreeNoteIds.has(note.id) ? " selected" : ""}`}
+                onClick={(event) => handleTreeNoteClick(note, event)}
                 draggable
                 onDragStart={(event) => {
                   setTreeDropIndicator(null);
-                  event.dataTransfer.setData("application/x-xreepad-note", note.id);
-                  event.dataTransfer.effectAllowed = "move";
+                  const selectedIds = selectedTreeNoteIds.has(note.id)
+                    ? Array.from(selectedTreeNoteIds)
+                    : [note.id];
+                  if (!selectedTreeNoteIds.has(note.id)) {
+                    treeSelectionAnchorRef.current = note.id;
+                    setSelectedTreeNoteIds(new Set([note.id]));
+                  }
+                  const rootIds = getTopLevelSelectedNoteIds(notes, selectedIds);
+                  event.dataTransfer.setData(
+                    TREE_NOTE_DRAG_TYPE,
+                    JSON.stringify(rootIds),
+                  );
+                  event.dataTransfer.effectAllowed = "copyMove";
                 }}
                 onDragEnd={() => setTreeDropIndicator(null)}
               >
@@ -3413,78 +4158,221 @@ function App() {
         ))}
       </header>
 
-      <div className="toolbar" role="toolbar" aria-label="Notebook and editor tools">
+      <div
+        className="toolbar"
+        role="toolbar"
+        aria-label="Notebook and editor tools"
+        onScroll={() => setClipboardMenuOpen(false)}
+      >
         {toolbarActions.map((action) => (
           <Fragment key={action.label}>
             {action.label === "New note" ? (
               <span className="toolbar-separator" aria-hidden="true" />
             ) : null}
-            <button
-              className="toolbar-button"
-              type="button"
-              title={
-                action.shortcut
-                  ? `${action.label} (${action.shortcut})`
-                  : action.label
-              }
-              disabled={action.disabled}
-              onClick={() => {
-                if (
-                  action.label === "New notebook" ||
-                  action.label === "Open notebook"
-                ) {
-                  void handleNotebookAction(action.label);
+            {action.label === "Sibling above" ? (
+              <span className="toolbar-separator" aria-hidden="true" />
+            ) : null}
+            {action.label === "Add note from clipboard" ? (
+              <div className="toolbar-split-button" ref={clipboardComboRef}>
+                <button
+                  className="toolbar-button toolbar-split-main"
+                  type="button"
+                  title={`Paste as new ${clipboardNotePlacement} (Ctrl+Shift+V)`}
+                  aria-label={`Paste as new ${clipboardNotePlacement}`}
+                  disabled={!activeNoteId}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => void createNoteFromClipboard(clipboardNotePlacement)}
+                >
+                  <img className="toolbar-icon" src={`/icons/${action.icon}`} alt="" />
+                  <span className="sr-only">
+                    Paste as new {clipboardNotePlacement}
+                  </span>
+                </button>
+                <button
+                  className="toolbar-button toolbar-split-toggle"
+                  type="button"
+                  title="Choose paste destination"
+                  aria-label="Choose paste destination"
+                  aria-haspopup="menu"
+                  aria-expanded={clipboardMenuOpen}
+                  disabled={!activeNoteId}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    if (clipboardMenuOpen) {
+                      setClipboardMenuOpen(false);
+                      return;
+                    }
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    const menuWidth = 230;
+                    setClipboardMenuPosition({
+                      top: bounds.bottom + 2,
+                      left: Math.max(
+                        8,
+                        Math.min(bounds.left, window.innerWidth - menuWidth - 8),
+                      ),
+                    });
+                    setClipboardMenuOpen(true);
+                  }}
+                >
+                  <span className="toolbar-dropdown-chevron" aria-hidden="true" />
+                </button>
+                {clipboardMenuOpen ? (
+                  <div
+                    className="toolbar-dropdown-menu"
+                    role="menu"
+                    aria-label="Paste as new note"
+                    style={{
+                      top: clipboardMenuPosition.top,
+                      left: clipboardMenuPosition.left,
+                    }}
+                  >
+                    {(["sibling", "child"] as const).map((placement) => (
+                      <button
+                        key={placement}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={clipboardNotePlacement === placement}
+                        onClick={() => {
+                          setClipboardNotePlacement(placement);
+                          setClipboardMenuOpen(false);
+                          void createNoteFromClipboard(placement);
+                        }}
+                      >
+                        <span>Paste as new {placement}</span>
+                        {clipboardNotePlacement === placement ? (
+                          <span aria-hidden="true">✓</span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <button
+                className="toolbar-button"
+                type="button"
+                title={
+                  action.shortcut
+                    ? `${action.label} (${action.shortcut})`
+                    : action.label
                 }
-                if (action.label === "New note") {
-                  void createRootOrChild(false);
-                }
-                if (action.label === "Add note from clipboard") {
-                  void createNoteFromClipboard();
-                }
-                if (action.label === "New child") {
-                  void createRootOrChild(true);
-                }
-                if (action.label === "Sibling above") {
-                  void createSibling(-1);
-                }
-                if (action.label === "Sibling below") {
-                  void createSibling(1);
-                }
-                if (action.label === "Move up") {
-                  void runHierarchyAction("move note up", (path, id) =>
-                    moveNote(path, id, -1),
-                  );
-                }
-                if (action.label === "Move down") {
-                  void runHierarchyAction("move note down", (path, id) =>
-                    moveNote(path, id, 1),
-                  );
-                }
-                if (action.label === "Indent") {
-                  void runHierarchyAction("indent note", indentNote);
-                }
-                if (action.label === "Outdent") {
-                  void runHierarchyAction("outdent note", outdentNote);
-                }
-                if (action.label === "Delete") {
-                  void deleteActiveNote();
-                }
-                if (action.label === "Export notebook") {
-                  void handleExport();
-                }
-                if (action.label === "Restore notebook") {
-                  void handleRestore();
-                }
-                if (action.label === "Attach") {
-                  void handleAttach();
-                }
-              }}
-            >
-              <img className="toolbar-icon" src={`/icons/${action.icon}`} alt="" />
-              <span className="sr-only">{action.label}</span>
-            </button>
+                disabled={action.disabled}
+                onClick={() => {
+                  if (
+                    action.label === "New notebook" ||
+                    action.label === "Open notebook"
+                  ) {
+                    void handleNotebookAction(action.label);
+                  }
+                  if (action.label === "New note") {
+                    void createRootOrChild(false);
+                  }
+                  if (action.label === "New child") {
+                    void createRootOrChild(true);
+                  }
+                  if (action.label === "Sibling above") {
+                    void createSibling(-1);
+                  }
+                  if (action.label === "Sibling below") {
+                    void createSibling(1);
+                  }
+                  if (action.label === "Move up") {
+                    void runHierarchyAction("move note up", (path, id) =>
+                      moveNote(path, id, -1),
+                    );
+                  }
+                  if (action.label === "Move down") {
+                    void runHierarchyAction("move note down", (path, id) =>
+                      moveNote(path, id, 1),
+                    );
+                  }
+                  if (action.label === "Indent") {
+                    void runHierarchyAction("indent note", indentNote);
+                  }
+                  if (action.label === "Outdent") {
+                    void runHierarchyAction("outdent note", outdentNote);
+                  }
+                  if (action.label === "Delete") {
+                    void deleteActiveNote();
+                  }
+                  if (action.label === "Export notebook") {
+                    void handleExport();
+                  }
+                  if (action.label === "Restore notebook") {
+                    void handleRestore();
+                  }
+                  if (action.label === "Attach") {
+                    void handleAttach();
+                  }
+                }}
+              >
+                <img className="toolbar-icon" src={`/icons/${action.icon}`} alt="" />
+                <span className="sr-only">{action.label}</span>
+              </button>
+            )}
           </Fragment>
         ))}
+        {activeNoteId ? (
+          <>
+            <span className="toolbar-separator" aria-hidden="true" />
+            <button
+              type="button"
+              className="toolbar-button"
+              title="Cut selected text"
+              aria-label="Cut selected text"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void cutEditorSelection()}
+            >
+              <img className="toolbar-icon" src="/icons/cut.svg" alt="" />
+            </button>
+            <button
+              type="button"
+              className="toolbar-button"
+              title="Copy selected text"
+              aria-label="Copy selected text"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void copyEditorSelection()}
+            >
+              <img className="toolbar-icon" src="/icons/copy.svg" alt="" />
+            </button>
+            <button
+              type="button"
+              className="toolbar-button"
+              title="Paste text from clipboard"
+              aria-label="Paste text from clipboard"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void pasteClipboardText()}
+            >
+              <img className="toolbar-icon" src="/icons/paste.svg" alt="" />
+            </button>
+            <button type="button" className="toolbar-button" title="Undo (Ctrl+Z)" aria-label="Undo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(-1)}><img className="toolbar-icon" src="/icons/undo.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Redo (Ctrl+Y)" aria-label="Redo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(1)}><img className="toolbar-icon" src="/icons/redo.svg" alt="" /></button>
+            <span className="toolbar-separator" aria-hidden="true" />
+            <button type="button" className="toolbar-button" title="Bold (Ctrl+B)" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("bold")}><img className="toolbar-icon" src="/icons/bold.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Italic (Ctrl+I)" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("italic")}><img className="toolbar-icon" src="/icons/italic.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Strikethrough" aria-label="Strikethrough" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("strikeThrough")}><img className="toolbar-icon" src="/icons/strikethrough.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Heading 1" aria-label="Heading 1" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h1")}><img className="toolbar-icon" src="/icons/heading-1.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Heading 2" aria-label="Heading 2" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h2")}><img className="toolbar-icon" src="/icons/heading-2.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Quote" aria-label="Quote" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("blockquote")}><img className="toolbar-icon" src="/icons/quote.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertUnorderedList")}><img className="toolbar-icon" src="/icons/bulleted-list.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertOrderedList")}><img className="toolbar-icon" src="/icons/numbered-list.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Code block" aria-label="Code block" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("pre")}><img className="toolbar-icon" src="/icons/code-block.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Insert table" aria-label="Insert table" onMouseDown={(event) => event.preventDefault()} onClick={insertTable}><img className="toolbar-icon" src="/icons/table.svg" alt="" /></button>
+            <button type="button" className="toolbar-button" title="Horizontal rule" aria-label="Horizontal rule" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertHorizontalRule")}><img className="toolbar-icon" src="/icons/horizontal-rule.svg" alt="" /></button>
+          </>
+        ) : null}
+        <span className="toolbar-separator" aria-hidden="true" />
+        <button
+          className="toolbar-button"
+          type="button"
+          title={navigationPanelVisible ? "Hide notebook tree" : "Show notebook tree"}
+          aria-label={navigationPanelVisible ? "Hide notebook tree" : "Show notebook tree"}
+          aria-pressed={navigationPanelVisible}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => setNavigationPanelVisible((visible) => !visible)}
+        >
+          <img className="toolbar-icon" src="/icons/tree-toggle.svg" alt="" />
+        </button>
         <button
           className="toolbar-button"
           type="button"
@@ -3517,27 +4405,19 @@ function App() {
             alt=""
           />
         </button>
-        <span className="toolbar-separator" aria-hidden="true" />
-        {activeNoteId ? (
-          <>
-            <button type="button" className="toolbar-button" title="Bold (Ctrl+B)" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("bold")}><img className="toolbar-icon" src="/icons/bold.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Italic (Ctrl+I)" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("italic")}><img className="toolbar-icon" src="/icons/italic.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Strikethrough" aria-label="Strikethrough" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("strikeThrough")}><img className="toolbar-icon" src="/icons/strikethrough.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Heading 1" aria-label="Heading 1" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h1")}><img className="toolbar-icon" src="/icons/heading-1.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Heading 2" aria-label="Heading 2" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("h2")}><img className="toolbar-icon" src="/icons/heading-2.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Quote" aria-label="Quote" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("blockquote")}><img className="toolbar-icon" src="/icons/quote.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertUnorderedList")}><img className="toolbar-icon" src="/icons/bulleted-list.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertOrderedList")}><img className="toolbar-icon" src="/icons/numbered-list.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Code block" aria-label="Code block" onMouseDown={(event) => { captureVisualSelection(); event.preventDefault(); }} onClick={() => applyEditorBlock("pre")}><img className="toolbar-icon" src="/icons/code-block.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Insert table" aria-label="Insert table" onMouseDown={(event) => event.preventDefault()} onClick={insertTable}><img className="toolbar-icon" src="/icons/table.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Horizontal rule" aria-label="Horizontal rule" onMouseDown={(event) => event.preventDefault()} onClick={() => applyEditorCommand("insertHorizontalRule")}><img className="toolbar-icon" src="/icons/horizontal-rule.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Undo (Ctrl+Z)" aria-label="Undo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(-1)}><img className="toolbar-icon" src="/icons/undo.svg" alt="" /></button>
-            <button type="button" className="toolbar-button" title="Redo (Ctrl+Y)" aria-label="Redo" onMouseDown={(event) => event.preventDefault()} onClick={() => moveEditorHistory(1)}><img className="toolbar-icon" src="/icons/redo.svg" alt="" /></button>
-          </>
-        ) : null}
       </div>
 
-      <main className="workspace">
+      <main
+        ref={workspaceRef}
+        className="workspace"
+        style={{
+          gridTemplateColumns: navigationPanelVisible
+            ? `${navigationPanelWidth}px ${NAVIGATION_RESIZER_WIDTH}px minmax(${MIN_DOCUMENT_PANEL_WIDTH}px, 1fr)`
+            : "minmax(0, 1fr)",
+        }}
+      >
+        {navigationPanelVisible ? (
+          <>
         <aside className="navigation-panel" aria-label="Notebook navigation">
           <input
             ref={searchRef}
@@ -3553,15 +4433,18 @@ function App() {
           <div
             className="tree-placeholder"
             onDragOver={(event) => {
-              if (
-                !Array.from(event.dataTransfer.types).includes(
-                  "application/x-xreepad-note",
-                )
-              ) {
+              const types = Array.from(event.dataTransfer.types);
+              const isNoteDrag = types.includes(TREE_NOTE_DRAG_TYPE);
+              const isTextDrag = hasExternalTreeTextDrag(types);
+              if (!isNoteDrag && !isTextDrag) {
                 return;
               }
               event.preventDefault();
-              event.dataTransfer.dropEffect = "move";
+              event.dataTransfer.dropEffect = isTextDrag
+                ? "copy"
+                : event.ctrlKey || event.metaKey
+                  ? "copy"
+                  : "move";
               setTreeDropIndicator((current) =>
                 current?.type === "root-end"
                   ? current
@@ -3581,10 +4464,37 @@ function App() {
               event.preventDefault();
               event.stopPropagation();
               setTreeDropIndicator(null);
-              const movedId = event.dataTransfer.getData("application/x-xreepad-note");
-              if (!movedId || !notebookPath) return;
-              const index = notes.filter((item) => item.parentId === null).length;
-              void runMoveTo(movedId, null, index);
+              if (
+                hasExternalTreeTextDrag(event.dataTransfer.types) &&
+                !Array.from(event.dataTransfer.types).includes(
+                  TREE_NOTE_DRAG_TYPE,
+                )
+              ) {
+                const rootIndex = notes.filter(
+                  (item) => item.parentId === null,
+                ).length;
+                void createNoteFromTreeTextDrop(event, null, rootIndex);
+                return;
+              }
+              const draggedNoteIds = parseTreeNoteDragData(
+                event.dataTransfer.getData(TREE_NOTE_DRAG_TYPE),
+              );
+              if (!draggedNoteIds) {
+                setStatusMessage("Could not read the dragged note selection.");
+                return;
+              }
+              const rootNoteIds = getTopLevelSelectedNoteIds(
+                notes,
+                draggedNoteIds,
+              );
+              if (!rootNoteIds.length || !notebookPath) return;
+              const copy = event.ctrlKey || event.metaKey;
+              const index = notes.filter(
+                (item) =>
+                  item.parentId === null &&
+                  (copy || !rootNoteIds.includes(item.id)),
+              ).length;
+              void runTreeDrop(rootNoteIds, null, index, copy);
             }}
           >
             {searchQuery ? (
@@ -3610,13 +4520,43 @@ function App() {
             ) : null}
           </div>
         </aside>
+        <div
+          className="navigation-resizer"
+          role="separator"
+          aria-label="Resize notebook navigation panel"
+          aria-orientation="vertical"
+          aria-valuemin={MIN_NAVIGATION_PANEL_WIDTH}
+          aria-valuemax={getMaximumNavigationPanelWidth()}
+          aria-valuenow={navigationPanelWidth}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const workspace = workspaceRef.current;
+            if (!workspace) return;
+            resizeNavigationPanel(
+              event.clientX - workspace.getBoundingClientRect().left,
+            );
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            resizeNavigationPanel(
+              navigationPanelWidth + (event.key === "ArrowRight" ? 16 : -16),
+            );
+          }}
+        />
+          </>
+        ) : null}
 
         <section className="document-panel" aria-label="Active note">
           <input
             ref={titleRef}
             className="title-input"
             type="text"
-            placeholder="Note title"
+            placeholder={activeNoteId ? "New note" : "Note title"}
             aria-label="Note title"
             value={noteTitle}
             onChange={(event) => setNoteTitle(event.currentTarget.value)}

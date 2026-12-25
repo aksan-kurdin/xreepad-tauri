@@ -159,6 +159,34 @@ export async function moveNoteTo(
   });
 }
 
+export async function moveNotesTo(
+  notebookPath: string,
+  noteIds: string[],
+  parentId: string | null,
+  index: number,
+): Promise<boolean> {
+  return invoke<boolean>("move_notes_to_command", {
+    path: notebookPath,
+    noteIds,
+    parentId,
+    index,
+  });
+}
+
+export async function copyNotesTo(
+  notebookPath: string,
+  noteIds: string[],
+  parentId: string | null,
+  index: number,
+): Promise<string[]> {
+  return invoke<string[]>("copy_notes_to_command", {
+    path: notebookPath,
+    noteIds,
+    parentId,
+    index,
+  });
+}
+
 export async function indentNote(
   notebookPath: string,
   noteId: string,

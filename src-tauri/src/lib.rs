@@ -183,6 +183,32 @@ fn move_note_to_command(
 }
 
 #[tauri::command]
+fn move_notes_to_command(
+    path: String,
+    note_ids: Vec<String>,
+    parent_id: Option<String>,
+    index: i64,
+) -> Result<bool, AppError> {
+    let store = NotebookStore::open_existing(&path)?;
+    let changed = store.move_notes_to(&note_ids, parent_id.as_deref(), index)?;
+    store.close()?;
+    Ok(changed)
+}
+
+#[tauri::command]
+fn copy_notes_to_command(
+    path: String,
+    note_ids: Vec<String>,
+    parent_id: Option<String>,
+    index: i64,
+) -> Result<Vec<String>, AppError> {
+    let store = NotebookStore::open_existing(&path)?;
+    let copies = store.copy_notes_to(&note_ids, parent_id.as_deref(), index)?;
+    store.close()?;
+    Ok(copies)
+}
+
+#[tauri::command]
 fn export_notebook_command(notebook_path: String, archive_path: String) -> Result<(), AppError> {
     export_notebook(
         std::path::Path::new(&notebook_path),
@@ -597,6 +623,8 @@ pub fn run() {
             transcribe_attachment,
             update_note_metadata,
             move_note_to_command,
+            move_notes_to_command,
+            copy_notes_to_command,
             initialize_default_notebook
         ])
         .run(tauri::generate_context!())

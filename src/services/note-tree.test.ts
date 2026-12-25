@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { NoteDto } from "./tauri";
 import {
   getNoteSelectionAfterDelete,
+  getTopLevelSelectedNoteIds,
   getTreeDropPlacement,
+  getTreeSelectionRange,
 } from "./note-tree";
 
 const note = (
@@ -69,5 +71,29 @@ describe("tree drop placement", () => {
 
   it("falls back to child placement for a zero-height target", () => {
     expect(getTreeDropPlacement(100, 100, 0)).toBe("inside");
+  });
+});
+
+describe("tree multi-selection", () => {
+  it("selects the visible range between the anchor and clicked note", () => {
+    expect(
+      getTreeSelectionRange(["first", "child", "last"], "first", "last"),
+    ).toEqual(["first", "child", "last"]);
+    expect(
+      getTreeSelectionRange(["first", "child", "last"], "last", "first"),
+    ).toEqual(["first", "child", "last"]);
+  });
+
+  it("keeps disjoint selected branches ordered and omits selected descendants", () => {
+    const notes = [
+      note("first", null, 0),
+      note("child", "first", 0),
+      note("second", null, 1),
+      note("third", null, 2),
+    ];
+
+    expect(
+      getTopLevelSelectedNoteIds(notes, ["third", "child", "first", "second"]),
+    ).toEqual(["first", "second", "third"]);
   });
 });

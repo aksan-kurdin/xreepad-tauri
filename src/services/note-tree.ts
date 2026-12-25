@@ -16,6 +16,61 @@ export function getTreeDropPlacement(
   return "inside";
 }
 
+export function getTreeSelectionRange(
+  visibleNoteIds: readonly string[],
+  anchorId: string,
+  clickedId: string,
+): string[] {
+  const anchorIndex = visibleNoteIds.indexOf(anchorId);
+  const clickedIndex = visibleNoteIds.indexOf(clickedId);
+  if (anchorIndex < 0 || clickedIndex < 0) return [clickedId];
+  return visibleNoteIds.slice(
+    Math.min(anchorIndex, clickedIndex),
+    Math.max(anchorIndex, clickedIndex) + 1,
+  );
+}
+
+export function getTopLevelSelectedNoteIds(
+  notes: readonly NoteTreeEntry[],
+  selectedIds: readonly string[],
+): string[] {
+  const notesById = new Map(notes.map((note) => [note.id, note]));
+  const selected = new Set(selectedIds);
+  const childrenByParent = new Map<string | null, NoteTreeEntry[]>();
+
+  for (const note of notes) {
+    const children = childrenByParent.get(note.parentId) ?? [];
+    children.push(note);
+    childrenByParent.set(note.parentId, children);
+  }
+  for (const children of childrenByParent.values()) {
+    children.sort((left, right) => left.sortOrder - right.sortOrder);
+  }
+
+  const orderedNotes: NoteTreeEntry[] = [];
+  const appendBranch = (note: NoteTreeEntry) => {
+    orderedNotes.push(note);
+    for (const child of childrenByParent.get(note.id) ?? []) {
+      appendBranch(child);
+    }
+  };
+  for (const root of childrenByParent.get(null) ?? []) appendBranch(root);
+
+  return orderedNotes
+    .filter((note) => selected.has(note.id))
+    .filter((note) => {
+      let parentId = note.parentId;
+      const visited = new Set<string>();
+      while (parentId && !visited.has(parentId)) {
+        if (selected.has(parentId)) return false;
+        visited.add(parentId);
+        parentId = notesById.get(parentId)?.parentId ?? null;
+      }
+      return true;
+    })
+    .map((note) => note.id);
+}
+
 export function getNoteSelectionAfterDelete(
   notes: readonly NoteTreeEntry[],
   deletedNoteId: string,
